@@ -45,6 +45,17 @@ export function startMock() {
             const q = body?.queries;
             const cursor = body?.cursor;
             if (q === '429' && once('429')) return send(429, { detail: 'Request was throttled.' }, { 'Retry-After': '1' });
+            // A key's monthly limit / a connector's daily cap, with the huge Retry-After an older
+            // gateway sent (seconds to the reset): must never be waited for or retried.
+            if (q === 'monthly-limit') {
+                return send(429, { success: false, error: 'This API key reached its monthly credit limit (used 50 of 50 credits).',
+                    code: 'key_monthly_limit_reached', used: 50, limit: 50, required: 1, resets_at: '2027-01-01T00:00:00Z' },
+                { 'Retry-After': '2592000' });
+            }
+            if (q === 'daily-cap') {
+                return send(429, { success: false, error: 'This connector reached its daily credit cap.',
+                    code: 'daily_cap_reached', used: 100, cap: 100, resets_at: '2026-12-15T00:00:00Z' }, { 'Retry-After': '86400' });
+            }
             if (q === '500' && once('500')) return send(500, { success: false, error: 'Internal server error: boom' });
             if (q === '402' && once('402')) return send(402, { success: false, error: 'Payment Required (from target site)' });
             if (q === '400') return send(400, { success: false, error: 'Unusable query.' });

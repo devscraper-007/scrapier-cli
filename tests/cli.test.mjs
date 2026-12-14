@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startMock, GOOD_KEY } from './mock-server.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -333,7 +333,7 @@ for (const impl of IMPLS) {
 // Retry-After is capped (60 s) for every retried answer; both CLIs read it the same way.
 test('parity: Retry-After waits are capped at 60 s and parsed identically', async () => {
     const headers = ['1', '1.5', '60', '61', '3600', '2592000', '1e12', 'Infinity', '0', '-5', 'abc', '', 'nan', null];
-    const { retryAfterSeconds, MAX_RETRY_WAIT_SECONDS } = await import(join(ROOT, 'node/src/api.js'));
+    const { retryAfterSeconds, MAX_RETRY_WAIT_SECONDS } = await import(pathToFileURL(join(ROOT, 'node/src/api.js')).href);
     assert.equal(MAX_RETRY_WAIT_SECONDS, 60);
     const fromNode = headers.map((h) => retryAfterSeconds(h));
     const py = await new Promise((resolve) => {

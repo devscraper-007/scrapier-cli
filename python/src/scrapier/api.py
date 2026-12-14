@@ -16,6 +16,16 @@ KEYS_URL = "https://app.scrapier.io/dashboard/api-keys"
 BILLING_URL = "https://app.scrapier.io/dashboard/billing"
 
 
+# The longest a Retry-After is waited out before a retry (seconds). A gateway answer
+# asking for longer (a limit that resets hours or weeks away) is capped, so the CLI
+# never hangs.
+MAX_RETRY_WAIT_SECONDS = 60
+
+# 429 codes no retry can change before `resets_at`: a key's monthly credit limit and a
+# connector's daily cap. Never retried.
+FINAL_429 = ("key_monthly_limit_reached", "daily_cap_reached")
+
+
 class EXIT:
     """Process exit codes. Documented in the README; scripts and agents branch on them."""
 
@@ -53,6 +63,14 @@ def _classify(status, body):
     if status in (401, 403):
         return False, CliError(
             "%s Check your API key (create one at %s)." % (message, KEYS_URL), EXIT.AUTH, status)
+    if status == 429 and body.get("code") in FINAL_429:
+        resets = body.get("resets_at")
+        resets = "a later time" if resets is None else _js(resets)
+        if body.get("code") == "key_monthly_limit_reached":
+            what = "this key's monthly credit limit resets at %s. Manage key limits at %s" % (resets, KEYS_URL)
+        else:
+            what = "this cap resets at %s." % resets
+        return False, CliError("HTTP 429: %s Not retried: %s" % (message, what), EXIT.API, status)
     # 429, any 5xx, and a 402 passed through from the target site are free to retry.
     retry = status == 429 or status >= 500 or status == 402
     return retry, CliError("HTTP %d: %s" % (status, message), EXIT.API, status)
@@ -67,6 +85,16 @@ def _js(value):
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)
+
+
+def retry_after_seconds(header):
+    """Seconds to wait from a Retry-After header: capped at MAX_RETRY_WAIT_SECONDS; None when
+    absent or unusable (same rules as the Node CLI's retryAfterSeconds)."""
+    try:
+        n = float(header) if header not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        return None
+    return min(n, MAX_RETRY_WAIT_SECONDS) if n > 0 else None
 
 
 def _backoff(attempt):
@@ -97,11 +125,8 @@ def request(path, method="GET", body=None, api_key=None, env=None, timeout=300.0
             retry, error = _classify(err.code, parsed)
             if not retry or attempt >= retries:
                 raise error
-            try:
-                retry_after = float(err.headers.get("Retry-After") or 0)
-            except ValueError:
-                retry_after = 0
-            wait = retry_after if retry_after > 0 else _backoff(attempt)
+            retry_after = retry_after_seconds(err.headers.get("Retry-After"))
+            wait = retry_after if retry_after is not None else _backoff(attempt)
             on_retry("HTTP %d" % err.code, wait, attempt + 1)
         except (socket.timeout, TimeoutError) as err:
             raise _timeout_error(timeout) from err

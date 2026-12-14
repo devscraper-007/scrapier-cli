@@ -22,6 +22,21 @@ export const baseUrl = (env = process.env) => (env.SCRAPIER_API_BASE || DEFAULT_
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// The longest a Retry-After is waited out before a retry (seconds). A gateway answer
+// asking for longer (a limit that resets hours or weeks away) is capped, so the CLI
+// never hangs, and a huge value can't overflow setTimeout into an instant retry burst.
+export const MAX_RETRY_WAIT_SECONDS = 60;
+
+// 429 codes no retry can change before `resets_at`: a key's monthly credit limit and a
+// connector's daily cap. Never retried.
+const FINAL_429 = new Set(['key_monthly_limit_reached', 'daily_cap_reached']);
+
+/** Seconds to wait from a Retry-After header: capped at MAX_RETRY_WAIT_SECONDS; null when absent or unusable. */
+export function retryAfterSeconds(header) {
+    const n = Number(header ?? '');
+    return n > 0 ? Math.min(n, MAX_RETRY_WAIT_SECONDS) : null;
+}
+
 function classify(status, body) {
     const message = body.error ?? body.detail ?? `HTTP ${status}`;
     if (status === 402 && 'balance' in body) {
@@ -32,6 +47,13 @@ function classify(status, body) {
     if (status === 401 || status === 403) {
         return { retry: false, error: new CliError(
             `${message} Check your API key (create one at ${KEYS_URL}).`, EXIT.AUTH, { status }) };
+    }
+    if (status === 429 && FINAL_429.has(body.code)) {
+        const resets = body.resets_at ?? 'a later time';
+        const what = body.code === 'key_monthly_limit_reached'
+            ? `this key's monthly credit limit resets at ${resets}. Manage key limits at ${KEYS_URL}`
+            : `this cap resets at ${resets}.`;
+        return { retry: false, error: new CliError(`HTTP 429: ${message} Not retried: ${what}`, EXIT.API, { status }) };
     }
     // 429, any 5xx, and a 402 passed through from the target site are free to retry.
     const retry = status === 429 || status >= 500 || status === 402;
@@ -79,8 +101,8 @@ export async function request(path, {
 
         const { retry, error } = classify(res.status, parsed);
         if (!retry || attempt >= retries) throw error;
-        const retryAfter = Number(res.headers.get('retry-after'));
-        const waitMs = retryAfter > 0 ? retryAfter * 1000 : backoff(attempt);
+        const retryAfter = retryAfterSeconds(res.headers.get('retry-after'));
+        const waitMs = retryAfter !== null ? retryAfter * 1000 : backoff(attempt);
         onRetry({ reason: `HTTP ${res.status}`, waitMs, attempt: attempt + 1 });
         await sleep(waitMs);
     }

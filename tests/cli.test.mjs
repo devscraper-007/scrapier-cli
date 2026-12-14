@@ -75,6 +75,7 @@ const PARITY = [
     ['run', 'instagram-profile', '--usernames', 'nasa', '--format', 'csv'],
     ['me'], ['me', '--json'],
     ['run', 'google-maps', '--queries', 'broke-later', '--pages', '3'],
+    ['run', 'google-maps', '--queries', 'monthly-limit'], ['run', 'google-maps', '--queries', 'daily-cap'],
     ['run', 'nope'], ['run', 'google-mapz'], ['run', 'instagram-profil'], ['run', 'google-maps'], ['run', 'google-maps', '--queries', 'x', '--pages', 'two'],
     ['bogus-command'],
 ];
@@ -230,6 +231,23 @@ for (const impl of IMPLS) {
         assert.match(r.stderr, /HTTP 429; retrying in 1\.0s \(attempt 2\)/);
     });
 
+    t('a key\'s monthly limit (429 key_monthly_limit_reached) is never retried, whatever Retry-After says', async () => {
+        const started = Date.now();
+        const r = await run(['run', 'google-maps', '--queries', 'monthly-limit']);
+        assert.equal(r.code, 2);
+        assert.equal(mock.calls('/google-maps/').length, 1);
+        assert.doesNotMatch(r.stderr, /retrying/);
+        assert.match(r.stderr, /HTTP 429: This API key reached its monthly credit limit \(used 50 of 50 credits\)\. Not retried: this key's monthly credit limit resets at 2027-01-01T00:00:00Z\. Manage key limits at https:\/\/app\.scrapier\.io\/dashboard\/api-keys/);
+        assert.ok(Date.now() - started < 10_000, 'no wait');
+    });
+
+    t('a daily cap (429 daily_cap_reached) is never retried', async () => {
+        const r = await run(['run', 'google-maps', '--queries', 'daily-cap']);
+        assert.equal(r.code, 2);
+        assert.equal(mock.calls('/google-maps/').length, 1);
+        assert.match(r.stderr, /Not retried: this cap resets at 2026-12-15T00:00:00Z\./);
+    });
+
     t('5xx and a target-site 402 (no balance) are retried', async () => {
         for (const q of ['500', '402']) {
             const r = await run(['run', 'google-maps', '--queries', q]);
@@ -311,6 +329,27 @@ for (const impl of IMPLS) {
         rmSync(dirs.dir, { recursive: true, force: true });
     });
 }
+
+// Retry-After is capped (60 s) for every retried answer; both CLIs read it the same way.
+test('parity: Retry-After waits are capped at 60 s and parsed identically', async () => {
+    const headers = ['1', '1.5', '60', '61', '3600', '2592000', '1e12', 'Infinity', '0', '-5', 'abc', '', 'nan', null];
+    const { retryAfterSeconds, MAX_RETRY_WAIT_SECONDS } = await import(join(ROOT, 'node/src/api.js'));
+    assert.equal(MAX_RETRY_WAIT_SECONDS, 60);
+    const fromNode = headers.map((h) => retryAfterSeconds(h));
+    const py = await new Promise((resolve) => {
+        const child = spawn(process.env.PYTHON || 'python3', ['-c',
+            'import json, sys; from scrapier.api import retry_after_seconds as r, MAX_RETRY_WAIT_SECONDS as m; '
+            + 'print(json.dumps([m] + [r(h) for h in json.load(sys.stdin)]))'],
+        { env: { ...INHERITED, PYTHONPATH: join(ROOT, 'python/src') } });
+        let out = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.on('close', () => resolve(JSON.parse(out)));
+        child.stdin.end(JSON.stringify(headers));
+    });
+    assert.equal(py[0], 60);
+    assert.deepEqual(py.slice(1), fromNode);
+    assert.deepEqual(fromNode, [1, 1.5, 60, 60, 60, 60, 60, 60, null, null, null, null, null, null]);
+});
 
 test('a key saved by one CLI works in the other', async () => {
     const dirs = freshDirs();

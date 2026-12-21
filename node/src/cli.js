@@ -10,6 +10,10 @@ import { loadCatalog, findEndpoint, search, platforms, resolveParam } from './ca
 import { json, jsonl, csv, listKeyOf, rowsOf } from './output.js';
 import { VERSION } from './version.js';
 import { HELP } from './help.js';
+import {
+    LEGACY_APPLIES_TO, LEGACY_SHEET, UNKNOWN, creditsCharged, effectiveCost, hasLegacyPrice, lookupSheet, priceFields,
+    rememberSheet, sheetLabel,
+} from './price-sheet.js';
 
 // Options that never take a value, so `--yes instagram-profile` stays two tokens.
 const BOOLEAN_OPTIONS = new Set(['help', 'version', 'yes', 'quiet', 'json', 'refresh']);
@@ -73,10 +77,11 @@ const onRetry = (io) => ({ reason, waitMs, attempt }) => io.err(
 async function cmdMe({ flags }, io) {
     const { key, source } = needKey(flags, io);
     const me = await request('/me', { apiKey: key, env: io.env, onRetry: onRetry(io) });
+    rememberSheet(io.env, key, me);
     if (flagValue(flags, 'json')) return io.out(json(me));
     const rows = [
         ['Email', me.email], ['Name', me.name], ['Plan', me.plan],
-        ['Credits', me.credits?.balance], ['Key from', source],
+        ['Credits', me.credits?.balance], ['Prices', sheetLabel(me)], ['Key from', source],
     ].filter(([, v]) => v !== undefined && v !== null && v !== '');
     io.out(rows.map(([k, v]) => `${`${k}:`.padEnd(10)}${v}`).join('\n') + '\n');
 }
@@ -119,6 +124,7 @@ async function cmdLogin({ flags }, io) {
     if (!key) throw new CliError('No key given.', EXIT.USAGE);
     const me = await request('/me', { apiKey: key, env: io.env, onRetry: onRetry(io) });
     const path = writeConfig({ api_key: key }, io.env);
+    rememberSheet(io.env, key, me);
     const who = [me.plan, me.credits?.balance !== undefined ? `${me.credits.balance} credits` : null].filter(Boolean).join(', ');
     io.err(`Logged in${me.email ? ` as ${me.email}` : ''}${who ? ` (${who})` : ''}. Key saved to ${path}`);
     if (io.env.SCRAPIER_API_KEY) io.err('Note: SCRAPIER_API_KEY is set and takes precedence over the saved key.');
@@ -140,6 +146,13 @@ async function cmdPlatforms({ flags }, io) {
 
 const credits = (n) => `${n} credit${n === 1 ? '' : 's'}`;
 
+// The account's price sheet, looked up (free GET /me, cached) only when one of
+// these endpoints has an earlier lifetime-deal price; otherwise no call is made.
+async function sheetFor(endpoints, flags, io) {
+    if (!endpoints.some(hasLegacyPrice)) return UNKNOWN;
+    return lookupSheet(io.env, resolveKey(flagValue(flags, 'api-key'), io.env).key);
+}
+
 async function cmdSearch({ positionals, flags }, io) {
     const query = positionals.join(' ');
     const platform = flagValue(flags, 'platform');
@@ -148,14 +161,22 @@ async function cmdSearch({ positionals, flags }, io) {
     let found = search(catalog, query, { platform: typeof platform === 'string' ? platform : undefined });
     const limit = Number(flagValue(flags, 'limit') ?? 25);
     if (Number.isInteger(limit) && limit > 0) found = found.slice(0, limit);
+    const sheet = await sheetFor(found, flags, io);
     if (flagValue(flags, 'json')) {
         return io.out(json(found.map((e) => ({
-            endpoint: e.slug, name: e.name, platform: e.platform, cost_credit: e.cost,
+            endpoint: e.slug, name: e.name, platform: e.platform, ...priceFields(e, sheet),
             pagination: e.pagination, disabled: e.disabled,
         }))));
     }
     if (found.length === 0) return io.err(`No endpoints match "${query}". Try fewer words, or: scrapier platforms`);
-    io.out(table(found.map((e) => [e.slug, e.cost, e.disabled ? `${e.name} (disabled)` : e.name]), ['ENDPOINT', 'COST', 'NAME']));
+    // Price unknown: "15 (10)", the standard price and the earlier lifetime-deal one.
+    const cost = (e) => effectiveCost(e, sheet) ?? `${e.cost} (${e.legacyCost})`;
+    io.out(table(found.map((e) => [e.slug, cost(e), e.disabled ? `${e.name} (disabled)` : e.name]), ['ENDPOINT', 'COST', 'NAME']));
+    const both = found.find((e) => effectiveCost(e, sheet) === null);
+    if (both) {
+        io.err(`COST "${cost(both)}" means ${credits(both.cost)}, or ${both.legacyCost} on ${LEGACY_APPLIES_TO}; `
+            + 'scrapier me shows which applies to you.');
+    }
     io.err('Parameters and cost: scrapier info <endpoint>');
 }
 
@@ -170,12 +191,22 @@ function exampleFor(e) {
     return `scrapier run ${e.slug}${names.map((k) => ` --${k} ${shellQuote(e.input[k].default_value || '<value>')}`).join('')}`;
 }
 
+function costLine(e, sheet) {
+    const pays = effectiveCost(e, sheet);
+    if (pays === null) return `${credits(e.cost)} per successful call (${e.legacyCost} on ${LEGACY_APPLIES_TO})`;
+    if (sheet === LEGACY_SHEET && hasLegacyPrice(e)) {
+        return `${credits(pays)} per successful call (your lifetime deal keeps the earlier price; standard ${e.cost})`;
+    }
+    return `${credits(pays)} per successful call`;
+}
+
 async function cmdInfo({ positionals, flags }, io) {
     if (!positionals[0]) throw new CliError('Usage: scrapier info <endpoint>', EXIT.USAGE);
     const e = findEndpoint(await catalogFor(flags, io), positionals[0]);
+    const sheet = await sheetFor([e], flags, io);
     if (flagValue(flags, 'json')) {
         return io.out(json({
-            endpoint: e.slug, name: e.name, platform: e.platform, cost_credit: e.cost, pagination: e.pagination,
+            endpoint: e.slug, name: e.name, platform: e.platform, ...priceFields(e, sheet), pagination: e.pagination,
             long_running: e.longRunning, disabled: e.disabled, disabled_reason: e.disabledReason || null,
             result_key: e.resultKey, input: e.input,
         }));
@@ -183,7 +214,7 @@ async function cmdInfo({ positionals, flags }, io) {
     const lines = [
         `${e.slug}: ${e.name}`,
         `Platform:    ${e.platform}`,
-        `Cost:        ${credits(e.cost)} per successful call`,
+        `Cost:        ${costLine(e, sheet)}`,
         `Pagination:  ${e.pagination === 'single' ? 'single (one call, no pages)' : 'cursor (--pages N follows next_cursor)'}`,
     ];
     if (e.resultKey) lines.push(`Results in:  ${e.resultKey}`);
@@ -251,6 +282,14 @@ async function confirm(question, io) {
     return /^y(es)?$/i.test(answer.trim());
 }
 
+// A run's cost: the header totals, plus the sheet's price for calls without one;
+// both prices when the sheet is unknown.
+function spent(endpoint, sheet, charged, unstated) {
+    const pays = effectiveCost(endpoint, sheet);
+    if (unstated === 0 || pays !== null) return credits(charged + unstated * (pays ?? 0));
+    return `${credits(charged + unstated * endpoint.cost)} (${charged + unstated * endpoint.legacyCost} on ${LEGACY_APPLIES_TO})`;
+}
+
 async function cmdRun({ positionals, flags }, io) {
     if (!positionals[0]) throw new CliError('Usage: scrapier run <endpoint> [--<param> <value> ...]. See: scrapier run --help', EXIT.USAGE);
     const endpoint = findEndpoint(await catalogFor(flags, io), positionals[0]);
@@ -282,9 +321,12 @@ async function cmdRun({ positionals, flags }, io) {
     const maxTime = Number(flagValue(flags, 'max-time') ?? 300);
     if (!(maxTime > 0)) throw new CliError('--max-time must be a number of seconds.', EXIT.USAGE);
 
-    const estimate = endpoint.cost * pages;
+    // The price this account pays; when the sheet is unknown, the standard (higher) one.
+    const sheet = await sheetFor([endpoint], flags, io);
+    const perCall = effectiveCost(endpoint, sheet) ?? endpoint.cost;
+    const estimate = perCall * pages;
     if (estimate >= CONFIRM_AT && !flagValue(flags, 'yes')) {
-        const what = `This run can cost up to ${credits(estimate)} (${credits(endpoint.cost)} per call x ${pages} page${pages === 1 ? '' : 's'}).`;
+        const what = `This run can cost up to ${credits(estimate)} (${credits(perCall)} per call x ${pages} page${pages === 1 ? '' : 's'}).`;
         if (!(io.stdin.isTTY && io.stderr.isTTY)) throw new CliError(`${what} Re-run with --yes to confirm.`, EXIT.USAGE);
         if (!(await confirm(`${what} Continue? [y/N] `, io))) throw new CliError('Cancelled. Nothing was charged.', EXIT.USAGE);
     }
@@ -299,12 +341,17 @@ async function cmdRun({ positionals, flags }, io) {
     let calls = 0;
     let cursor = null;
     let failure = null;
+    // What the gateway says it charged (X-Scrapier-Credits-Charged), and the calls it did not say for.
+    let charged = 0;
+    let unstated = 0;
     for (let page = 1; page <= pages; page++) {
         let body;
+        let header = null;
         try {
             body = await request(`/${endpoint.slug}/`, {
                 method: 'POST', body: page === 1 ? params : { ...cookies, cursor }, apiKey: key, env: io.env,
                 timeoutMs: maxTime * 1000, onRetry: onRetry(io),
+                onResponse: (headers) => { header = creditsCharged(headers.get('x-scrapier-credits-charged')); },
             });
         } catch (err) {
             if (calls === 0) throw err;
@@ -312,6 +359,8 @@ async function cmdRun({ positionals, flags }, io) {
             break;
         }
         calls++;
+        if (header === null) unstated++;
+        else charged += header;
         const data = body?.data && typeof body.data === 'object' ? body.data : {};
         if (merged === null) {
             merged = { ...data };
@@ -332,7 +381,7 @@ async function cmdRun({ positionals, flags }, io) {
     else io.out(text);
 
     const counted = listKey ? `, ${rows.length} ${listKey}` : '';
-    note(`Done: ${calls} call${calls === 1 ? '' : 's'}${counted}, ${credits(calls * endpoint.cost)}.${typeof outPath === 'string' ? ` Saved to ${outPath}` : ''}`);
+    note(`Done: ${calls} call${calls === 1 ? '' : 's'}${counted}, ${spent(endpoint, sheet, charged, unstated)}.${typeof outPath === 'string' ? ` Saved to ${outPath}` : ''}`);
     if (cursor) note(`More results: scrapier run ${endpoint.slug} --cursor ${cursor}`);
     if (failure) {
         failure.message = `Stopped after ${calls} page${calls === 1 ? '' : 's'} (results above were kept): ${failure.message}`;

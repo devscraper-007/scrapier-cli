@@ -9,11 +9,11 @@ Usage:
 Commands:
   login              Save your API key (it is checked first)
   logout             Remove the saved API key
-  me                 Show your plan and credit balance (free)
+  me                 Show your plan, credit balance and price list (free)
   platforms          List platforms and their endpoint counts (free)
   search <words>     Find endpoints, e.g. scrapier search instagram posts (free)
   info <endpoint>    Show an endpoint's parameters, cost and result key (free)
-  run <endpoint>     Run a scrape (1 or 2 credits per successful call)
+  run <endpoint>     Run a scrape (most cost 10 credits per successful call)
 
 Global options:
   --api-key <key>    Use this key instead of SCRAPIER_API_KEY or the saved one
@@ -48,7 +48,10 @@ Deletes the saved API key. SCRAPIER_API_KEY, if set, still works.
 const me = `Usage:
   scrapier me [--json]
 
-Shows your account, plan and credit balance. Free.
+Shows your account, plan, credit balance and the price list your account
+pays: "standard", or "earlier prices" for lifetime deals bought before the
+December 2026 price change, which keep the earlier price on the endpoints
+whose price went up. Free.
 `;
 
 const platforms = `Usage:
@@ -92,9 +95,11 @@ Options:
   -p, --param <k=v>    Pass a parameter whose name clashes with an option above
   --api-key <key>      Use this key for this run
 
-Billing: each successful call costs the endpoint's cost_credit (1 or 2
-credits, depending on the endpoint), however many results it returns,
-including a page with no results. Failed calls are free. Every page is a call.
+Billing: each successful call costs the endpoint's cost_credit (most cost 10
+credits, some more; scrapier info <endpoint> shows the price), however many
+results it returns, including a page with no results. Failed calls are free.
+Every page is a call. Lifetime deals bought before the December 2026 price
+change keep the earlier price on the endpoints whose price went up.
 
 Examples:
   scrapier run instagram-profile --usernames mrbeast

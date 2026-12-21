@@ -49,6 +49,9 @@ function normalize(body) {
                 name: api.name ?? '',
                 // An endpoint the catalog has not priced is billed at the default, 2 credits.
                 cost: api.cost_credit ?? 2,
+                // The earlier price that lifetime deals bought before the December 2026 price
+                // change keep (price-sheet.js); null when the endpoint has none.
+                legacyCost: typeof api.legacy_cost_credit === 'number' ? api.legacy_cost_credit : null,
                 pagination: api.pagination ?? 'cursor',
                 disabled: Boolean(api.disabled),
                 disabledReason: api.disabled_reason ?? '',

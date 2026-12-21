@@ -14,6 +14,8 @@ from .catalog import find_endpoint, load_catalog, platforms, resolve_param, sear
 from .config import config_path, delete_config, resolve_key, write_config
 from .help import HELP
 from .output import csv, json, jsonl, list_key_of, rows_of
+from .price_sheet import (LEGACY_APPLIES_TO, LEGACY_SHEET, UNKNOWN, credits_charged, effective_cost,
+                          has_legacy_price, lookup_sheet, price_fields, remember_sheet, sheet_label)
 
 # Options that never take a value, so `--yes instagram-profile` stays two tokens.
 BOOLEAN_OPTIONS = {"help", "version", "yes", "quiet", "json", "refresh"}
@@ -102,16 +104,25 @@ def credits(n):
     return "%s credit%s" % (n, "" if n == 1 else "s")
 
 
+def sheet_for(endpoints, flags, io):
+    """The account's price sheet, looked up (free GET /me, cached) only when one of these
+    endpoints has an earlier lifetime-deal price; otherwise no call is made."""
+    if not any(has_legacy_price(e) for e in endpoints):
+        return UNKNOWN
+    return lookup_sheet(io.env, resolve_key(flag_value(flags, "api-key"), io.env)[0])
+
+
 # ── commands ────────────────────────────────────────────────────────────────
 
 def cmd_me(positionals, flags, io):
     key, source = need_key(flags, io)
     me = request("/me", api_key=key, env=io.env, on_retry=on_retry(io))
+    remember_sheet(io.env, key, me)
     if flag_value(flags, "json"):
         return io.out(json(me))
     balance = (me.get("credits") or {}).get("balance") if isinstance(me.get("credits"), dict) else None
     rows = [("Email", me.get("email")), ("Name", me.get("name")), ("Plan", me.get("plan")),
-            ("Credits", balance), ("Key from", source)]
+            ("Credits", balance), ("Prices", sheet_label(me)), ("Key from", source)]
     rows = [(k, v) for k, v in rows if v is not None and v != ""]
     io.out("\n".join(("%s:" % k).ljust(10) + _text(v) for k, v in rows) + "\n")
 
@@ -128,6 +139,7 @@ def cmd_login(positionals, flags, io):
         raise CliError("No key given.", EXIT.USAGE)
     me = request("/me", api_key=key, env=io.env, on_retry=on_retry(io))
     path = write_config({"api_key": key}, io.env)
+    remember_sheet(io.env, key, me)
     balance = (me.get("credits") or {}).get("balance") if isinstance(me.get("credits"), dict) else None
     who = ", ".join(x for x in [me.get("plan"), "%s credits" % balance if balance is not None else None] if x)
     io.err("Logged in%s%s. Key saved to %s" % (
@@ -167,15 +179,26 @@ def cmd_search(positionals, flags, io):
         limit = 0
     if limit > 0:
         found = found[:limit]
+    sheet = sheet_for(found, flags, io)
     if flag_value(flags, "json"):
-        return io.out(json([{
-            "endpoint": e["slug"], "name": e["name"], "platform": e["platform"], "cost_credit": e["cost"],
-            "pagination": e["pagination"], "disabled": e["disabled"],
-        } for e in found]))
+        return io.out(json([dict(
+            [("endpoint", e["slug"]), ("name", e["name"]), ("platform", e["platform"])]
+            + list(price_fields(e, sheet).items())
+            + [("pagination", e["pagination"]), ("disabled", e["disabled"])]) for e in found]))
     if not found:
         return io.err('No endpoints match "%s". Try fewer words, or: scrapier platforms' % query)
-    io.out(table([(e["slug"], e["cost"], "%s (disabled)" % e["name"] if e["disabled"] else e["name"]) for e in found],
+
+    def cost(e):
+        # Price unknown: "15 (10)", the standard price and the earlier lifetime-deal one.
+        pays = effective_cost(e, sheet)
+        return "%s (%s)" % (e["cost"], e["legacy_cost"]) if pays is None else pays
+
+    io.out(table([(e["slug"], cost(e), "%s (disabled)" % e["name"] if e["disabled"] else e["name"]) for e in found],
                  ["ENDPOINT", "COST", "NAME"]))
+    both = next((e for e in found if effective_cost(e, sheet) is None), None)
+    if both:
+        io.err('COST "%s" means %s, or %s on %s; scrapier me shows which applies to you.'
+               % (cost(both), credits(both["cost"]), both["legacy_cost"], LEGACY_APPLIES_TO))
     io.err("Parameters and cost: scrapier info <endpoint>")
 
 
@@ -196,20 +219,32 @@ def example_for(e):
         " --%s %s" % (k, shell_quote(e["input"][k].get("default_value") or "<value>")) for k in names))
 
 
+def cost_line(e, sheet):
+    pays = effective_cost(e, sheet)
+    if pays is None:
+        return "%s per successful call (%s on %s)" % (credits(e["cost"]), e["legacy_cost"], LEGACY_APPLIES_TO)
+    if sheet == LEGACY_SHEET and has_legacy_price(e):
+        return "%s per successful call (your lifetime deal keeps the earlier price; standard %s)" % (
+            credits(pays), e["cost"])
+    return "%s per successful call" % credits(pays)
+
+
 def cmd_info(positionals, flags, io):
     if not positionals:
         raise CliError("Usage: scrapier info <endpoint>", EXIT.USAGE)
     e = find_endpoint(catalog_for(flags, io), positionals[0])
+    sheet = sheet_for([e], flags, io)
     if flag_value(flags, "json"):
-        return io.out(json({
-            "endpoint": e["slug"], "name": e["name"], "platform": e["platform"], "cost_credit": e["cost"],
-            "pagination": e["pagination"], "long_running": e["long_running"], "disabled": e["disabled"],
-            "disabled_reason": e["disabled_reason"] or None, "result_key": e["result_key"], "input": e["input"],
-        }))
+        return io.out(json(dict(
+            [("endpoint", e["slug"]), ("name", e["name"]), ("platform", e["platform"])]
+            + list(price_fields(e, sheet).items())
+            + [("pagination", e["pagination"]), ("long_running", e["long_running"]), ("disabled", e["disabled"]),
+               ("disabled_reason", e["disabled_reason"] or None), ("result_key", e["result_key"]),
+               ("input", e["input"])])))
     lines = [
         "%s: %s" % (e["slug"], e["name"]),
         "Platform:    %s" % e["platform"],
-        "Cost:        %s per successful call" % credits(e["cost"]),
+        "Cost:        %s" % cost_line(e, sheet),
         "Pagination:  %s" % ("single (one call, no pages)" if e["pagination"] == "single"
                              else "cursor (--pages N follows next_cursor)"),
     ]
@@ -291,6 +326,16 @@ def _number(value):
         return float("nan")
 
 
+def spent(endpoint, sheet, charged, unstated):
+    """A run's cost: the header totals, plus the sheet's price for calls without one; both
+    prices when the sheet is unknown."""
+    pays = effective_cost(endpoint, sheet)
+    if unstated == 0 or pays is not None:
+        return credits(charged + unstated * (pays or 0))
+    return "%s (%s on %s)" % (credits(charged + unstated * endpoint["cost"]),
+                              charged + unstated * endpoint["legacy_cost"], LEGACY_APPLIES_TO)
+
+
 def cmd_run(positionals, flags, io):
     if not positionals:
         raise CliError("Usage: scrapier run <endpoint> [--<param> <value> ...]. See: scrapier run --help", EXIT.USAGE)
@@ -325,10 +370,15 @@ def cmd_run(positionals, flags, io):
     if not max_time > 0:
         raise CliError("--max-time must be a number of seconds.", EXIT.USAGE)
 
-    estimate = endpoint["cost"] * pages
+    # The price this account pays; when the sheet is unknown, the standard (higher) one.
+    sheet = sheet_for([endpoint], flags, io)
+    per_call = effective_cost(endpoint, sheet)
+    if per_call is None:
+        per_call = endpoint["cost"]
+    estimate = per_call * pages
     if estimate >= CONFIRM_AT and not flag_value(flags, "yes"):
         what = "This run can cost up to %s (%s per call x %d page%s)." % (
-            credits(estimate), credits(endpoint["cost"]), pages, "" if pages == 1 else "s")
+            credits(estimate), credits(per_call), pages, "" if pages == 1 else "s")
         if not (io.stdin.isatty() and io.stderr.isatty()):
             raise CliError("%s Re-run with --yes to confirm." % what, EXIT.USAGE)
         if not confirm("%s Continue? [y/N] " % what, io):
@@ -341,17 +391,29 @@ def cmd_run(positionals, flags, io):
     # Pages after the first send only the cursor, plus any session cookie (not stored in the cursor).
     cookies = {k: v for k, v in params.items() if COOKIE_PARAM.search(k)}
     merged, list_key, calls, cursor, failure = None, None, 0, None, None
+    # What the gateway says it charged (X-Scrapier-Credits-Charged), and the calls it did not say for.
+    charged, unstated = 0, 0
     for page in range(1, pages + 1):
+        header = []
+
+        def on_response(headers):
+            header.append(credits_charged(headers.get("X-Scrapier-Credits-Charged")))
+
         try:
             body = request("/%s/" % endpoint["slug"], method="POST",
                            body=params if page == 1 else dict(cookies, cursor=cursor),
-                           api_key=key, env=io.env, timeout=max_time, on_retry=on_retry(io))
+                           api_key=key, env=io.env, timeout=max_time, on_retry=on_retry(io),
+                           on_response=on_response)
         except CliError as err:
             if calls == 0:
                 raise
             failure = err
             break
         calls += 1
+        if not header or header[-1] is None:
+            unstated += 1
+        else:
+            charged += header[-1]
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
         if merged is None:
             merged = dict(data)
@@ -377,7 +439,8 @@ def cmd_run(positionals, flags, io):
         io.out(text)
 
     counted = ", %d %s" % (len(rows), list_key) if list_key else ""
-    note("Done: %d call%s%s, %s.%s" % (calls, "" if calls == 1 else "s", counted, credits(calls * endpoint["cost"]),
+    note("Done: %d call%s%s, %s.%s" % (calls, "" if calls == 1 else "s", counted,
+                                       spent(endpoint, sheet, charged, unstated),
                                        " Saved to %s" % out_path if isinstance(out_path, str) else ""))
     if cursor:
         note("More results: scrapier run %s --cursor %s" % (endpoint["slug"], cursor))

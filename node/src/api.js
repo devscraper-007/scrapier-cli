@@ -62,10 +62,11 @@ function classify(status, body) {
 
 /**
  * Call the API and return the parsed JSON body of a 2xx response.
- * POST sends `body` as JSON; GET sends no body.
+ * POST sends `body` as JSON; GET sends no body. `onResponse` gets the 2xx
+ * response's headers (for X-Scrapier-Credits-Charged).
  */
 export async function request(path, {
-    method = 'GET', body, apiKey, env = process.env, timeoutMs = 300_000, retries = 3, onRetry = () => {},
+    method = 'GET', body, apiKey, env = process.env, timeoutMs = 300_000, retries = 3, onRetry = () => {}, onResponse = () => {},
 } = {}) {
     const url = `${baseUrl(env)}${path}`;
     const headers = { 'User-Agent': `scrapier-cli/${VERSION} (node)`, Accept: 'application/json' };
@@ -97,7 +98,7 @@ export async function request(path, {
         const text = await res.text();
         let parsed = {};
         try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { error: text.slice(0, 200) }; }
-        if (res.ok) return parsed;
+        if (res.ok) { onResponse(res.headers); return parsed; }
 
         const { retry, error } = classify(res.status, parsed);
         if (!retry || attempt >= retries) throw error;

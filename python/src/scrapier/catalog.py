@@ -61,11 +61,15 @@ def _normalize(body):
     for group in body.get("endpoints") or []:
         for api in group.get("apis") or []:
             cost = api.get("cost_credit")
+            # The earlier price that lifetime deals bought before the December 2026 price
+            # change keep (price_sheet.py); None when the endpoint has none.
+            legacy = api.get("legacy_cost_credit")
             endpoints.append({
                 "slug": str(api.get("endpoint")).strip("/"),
                 "platform": group.get("platform"),
                 "name": api.get("name") or "",
                 "cost": 2 if cost is None else cost,  # unpriced endpoints default to 2 credits
+                "legacy_cost": legacy if isinstance(legacy, (int, float)) and not isinstance(legacy, bool) else None,
                 "pagination": api.get("pagination") or "cursor",
                 "disabled": bool(api.get("disabled")),
                 "disabled_reason": api.get("disabled_reason") or "",

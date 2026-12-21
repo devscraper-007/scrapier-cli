@@ -9,7 +9,7 @@ import { mkdtempSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { startMock, GOOD_KEY } from './mock-server.mjs';
+import { startMock, GOOD_KEY, LTD_KEY, STD_KEY, ODD_KEY } from './mock-server.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = JSON.parse(readFileSync(join(ROOT, 'node/package.json'), 'utf8')).version;
@@ -88,6 +88,31 @@ for (const args of PARITY) {
         assert.equal(r.python.code, r.node.code, 'exit code differs');
         assert.deepEqual(r.python.calls.map((c) => [c.method, c.url, c.body]), r.node.calls.map((c) => [c.method, c.url, c.body]), 'requests differ');
     });
+}
+
+// The gateway after the December 2026 price change (/ltd in the mock): legacy prices in
+// the catalog, price_sheet on /me, X-Scrapier-Credits-Charged on billed calls.
+const ltdEnv = (key) => ({ SCRAPIER_API_BASE: mock.base.replace('/api/v2', '/ltd/api/v2'), ...(key ? { SCRAPIER_API_KEY: key } : {}) });
+const LTD_PARITY = [
+    ['search', 'maps'], ['search', 'google', '--json'], ['search', 'airbnb'],
+    ['info', 'google-maps'], ['info', 'google-maps', '--json'], ['info', 'airbnb-listings'],
+    ['info', 'truth-social-posts', '--json'], ['info', 'instagram-profile'],
+    ['me'], ['me', '--json'],
+    ['run', 'google-maps', '--queries', 'coffee', '--pages', '2', '--yes'],
+    ['run', 'google-maps', '--queries', 'no-header', '--yes'],
+    ['run', 'google-maps', '--queries', 'bad-header', '--yes'],
+    ['run', 'airbnb-listings', '--query', 'x'], ['run', 'airbnb-listings', '--query', 'x', '--yes'],
+];
+for (const [label, key] of [['lifetime', LTD_KEY], ['standard', STD_KEY], ['sheet absent', GOOD_KEY], ['odd sheet', ODD_KEY], ['no key', null]]) {
+    for (const args of LTD_PARITY) {
+        test(`parity (price change, ${label}): scrapier ${args.join(' ')}`, async () => {
+            const r = await both(args, { env: ltdEnv(key) });
+            assert.equal(r.python.stdout, r.node.stdout, 'stdout differs');
+            assert.equal(r.python.stderr, r.node.stderr, 'stderr differs');
+            assert.equal(r.python.code, r.node.code, 'exit code differs');
+            assert.deepEqual(r.python.calls.map((c) => [c.method, c.url, c.body]), r.node.calls.map((c) => [c.method, c.url, c.body]), 'requests differ');
+        });
+    }
 }
 
 // ── behaviour, per implementation ───────────────────────────────────────────
@@ -318,6 +343,99 @@ for (const impl of IMPLS) {
         assert.equal(r.code, 3);
     });
 
+    t('without legacy prices in the catalog, no price-sheet lookup is made', async () => {
+        for (const args of [['info', 'google-maps'], ['search', 'maps'], ['run', 'google-maps', '--queries', 'coffee']]) {
+            const r = await run(args);
+            assert.equal(r.code, 0, r.stderr);
+            assert.equal(mock.calls('/me').length, 0, args.join(' '));
+        }
+        assert.ok(!existsSync(join(freshDirs().SCRAPIER_CACHE_DIR, 'price-sheet.json')));
+    });
+
+    t('price change: a lifetime deal bought before it sees and pays the earlier price', async () => {
+        const dirs = freshDirs();
+        const env = ltdEnv(LTD_KEY);
+        let r = await run(['info', 'google-maps'], { env, dirs });
+        assert.equal(r.code, 0, r.stderr);
+        assert.match(r.stdout, /Cost: +10 credits per successful call \(your lifetime deal keeps the earlier price; standard 15\)/);
+        assert.equal(mock.calls('/me').length, 1);
+        r = await run(['info', 'google-maps', '--json'], { env, dirs });
+        const info = JSON.parse(r.stdout);
+        assert.equal(info.cost_credit, 10);
+        assert.equal(info.legacy_cost_credit, undefined);
+        assert.match(info.price_note, /pays 10 credits per call.*standard price 15/);
+        assert.equal(mock.calls('/me').length, 0, 'the sheet is cached');
+        r = await run(['search', 'maps'], { env, dirs });
+        assert.match(r.stdout, /google-maps +10 /);
+        r = await run(['run', 'google-maps', '--queries', 'coffee', '--pages', '2', '--yes'], { env, dirs });
+        assert.equal(r.code, 0, r.stderr);
+        assert.match(r.stderr, /Done: 2 calls, 3 places, 20 credits\./);
+        // No header (an older gateway): the sheet's price.
+        r = await run(['run', 'google-maps', '--queries', 'no-header', '--yes'], { env, dirs });
+        assert.match(r.stderr, /Done: 1 call, 2 places, 10 credits\./);
+        // The --yes threshold counts this account's price.
+        r = await run(['run', 'airbnb-listings', '--query', 'x', '--pages', '2'], { env, dirs });
+        assert.equal(r.code, 1);
+        assert.match(r.stderr, /can cost up to 40 credits \(20 credits per call x 2 pages\)/);
+        r = await run(['me'], { env, dirs });
+        assert.match(r.stdout, /Prices: +earlier prices \(lifetime deal bought before the December 2026 price change\)\n/);
+    });
+
+    t('price change: a standard account sees and pays the new price', async () => {
+        const dirs = freshDirs();
+        const env = ltdEnv(STD_KEY);
+        let r = await run(['info', 'google-maps', '--json'], { env, dirs });
+        assert.deepEqual(Object.keys(JSON.parse(r.stdout)).slice(3, 5), ['cost_credit', 'pagination']);
+        assert.equal(JSON.parse(r.stdout).cost_credit, 15);
+        r = await run(['info', 'google-maps'], { env, dirs });
+        assert.match(r.stdout, /Cost: +15 credits per successful call\n/);
+        r = await run(['run', 'google-maps', '--queries', 'bad-header', '--yes'], { env, dirs });
+        assert.match(r.stderr, /Done: 1 call, 2 places, 15 credits\./, 'a malformed header is not trusted');
+        r = await run(['me'], { env, dirs });
+        assert.match(r.stdout, /Prices: +standard\n/);
+    });
+
+    t('price change: an unknown sheet shows both prices', async () => {
+        for (const env of [ltdEnv(GOOD_KEY), ltdEnv(null), ltdEnv('sk_live_nope')]) {
+            const dirs = freshDirs();
+            let r = await run(['info', 'google-maps'], { env, dirs });
+            assert.equal(r.code, 0, r.stderr);
+            assert.match(r.stdout, /Cost: +15 credits per successful call \(10 on lifetime deals bought before the December 2026 price change\)/);
+            r = await run(['info', 'google-maps', '--json'], { env, dirs });
+            const info = JSON.parse(r.stdout);
+            assert.equal(info.cost_credit, 15);
+            assert.equal(info.legacy_cost_credit, 10);
+            assert.equal(info.price_note, '15 credits (10 on lifetime deals bought before the December 2026 price change). scrapier me shows which applies to this account.');
+            r = await run(['search', 'maps'], { env, dirs });
+            assert.match(r.stdout, /google-maps +15 \(10\) /);
+            assert.match(r.stderr, /COST "15 \(10\)" means 15 credits, or 10 on lifetime deals bought before the December 2026 price change; scrapier me shows which applies to you\./);
+        }
+        let r = await run(['info', 'google-maps'], { env: ltdEnv(null) });
+        assert.equal(mock.calls('/me').length, 0, 'no key, no lookup');
+        r = await run(['run', 'google-maps', '--queries', 'no-header', '--yes'], { env: ltdEnv(GOOD_KEY) });
+        assert.match(r.stderr, /Done: 1 call, 2 places, 15 credits \(10 on lifetime deals bought before the December 2026 price change\)\./);
+        r = await run(['run', 'google-maps', '--queries', 'coffee', '--yes'], { env: ltdEnv(GOOD_KEY) });
+        assert.match(r.stderr, /Done: 1 call, 2 places, 15 credits\./, 'the header settles it');
+        r = await run(['me'], { env: ltdEnv(GOOD_KEY) });
+        assert.doesNotMatch(r.stdout, /Prices:/);
+        r = await run(['me'], { env: ltdEnv(ODD_KEY) });
+        assert.match(r.stdout, /Prices: +ltd_2099_01\n/);
+    });
+
+    t('price change: `me` caches the sheet for info and run; a legacy price above the price is ignored', async () => {
+        const dirs = freshDirs();
+        const env = ltdEnv(LTD_KEY);
+        await run(['me'], { env, dirs });
+        const r = await run(['info', 'google-maps'], { env, dirs });
+        assert.match(r.stdout, /Cost: +10 credits/);
+        assert.equal(mock.calls('/me').length, 0);
+        const cached = readFileSync(join(dirs.SCRAPIER_CACHE_DIR, 'price-sheet.json'), 'utf8');
+        assert.doesNotMatch(cached, new RegExp(LTD_KEY), 'only a hash of the key is stored');
+        const t2 = await run(['info', 'truth-social-posts', '--json'], { env: ltdEnv(GOOD_KEY) });
+        assert.deepEqual(Object.keys(JSON.parse(t2.stdout)).filter((k) => /price|cost/.test(k)), ['cost_credit']);
+        assert.equal(mock.calls('/me').length, 0);
+    });
+
     t('the catalog is cached and reused', async () => {
         const dirs = freshDirs();
         await run(['search', 'maps'], { dirs });
@@ -349,6 +467,25 @@ test('parity: Retry-After waits are capped at 60 s and parsed identically', asyn
     assert.equal(py[0], 60);
     assert.deepEqual(py.slice(1), fromNode);
     assert.deepEqual(fromNode, [1, 1.5, 60, 60, 60, 60, 60, 60, null, null, null, null, null, null]);
+});
+
+// X-Scrapier-Credits-Charged: both CLIs trust only a plain non-negative integer.
+test('parity: credits-charged headers are parsed identically', async () => {
+    const headers = ['10', ' 15 ', '0', '007', '1.5', '-1', '1e3', 'abc', '', '1234567890', '123456789', null];
+    const { creditsCharged } = await import(pathToFileURL(join(ROOT, 'node/src/price-sheet.js')).href);
+    const fromNode = headers.map((h) => creditsCharged(h));
+    const py = await new Promise((resolve) => {
+        const child = spawn(process.env.PYTHON || 'python3', ['-c',
+            'import json, sys; from scrapier.price_sheet import credits_charged as c; '
+            + 'print(json.dumps([c(h) for h in json.load(sys.stdin)]))'],
+        { env: { ...INHERITED, PYTHONPATH: join(ROOT, 'python/src') } });
+        let out = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.on('close', () => resolve(JSON.parse(out)));
+        child.stdin.end(JSON.stringify(headers));
+    });
+    assert.deepEqual(py, fromNode);
+    assert.deepEqual(fromNode, [10, 15, 0, 7, null, null, null, null, null, null, 123456789, null]);
 });
 
 test('a key saved by one CLI works in the other', async () => {

@@ -103,8 +103,9 @@ def _backoff(attempt):
 
 
 def request(path, method="GET", body=None, api_key=None, env=None, timeout=300.0, retries=3,
-            on_retry=lambda reason, wait, attempt: None):
-    """Call the API and return the parsed JSON body of a 2xx response."""
+            on_retry=lambda reason, wait, attempt: None, on_response=lambda headers: None):
+    """Call the API and return the parsed JSON body of a 2xx response. `on_response` gets
+    the 2xx response's headers (for X-Scrapier-Credits-Charged)."""
     url = base_url(env) + path
     headers = {"User-Agent": "scrapier-cli/%s (python)" % __version__, "Accept": "application/json"}
     if api_key:
@@ -119,7 +120,9 @@ def request(path, method="GET", body=None, api_key=None, env=None, timeout=300.0
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as res:
-                return _parse(res.read())
+                parsed = _parse(res.read())
+                on_response(res.headers)
+                return parsed
         except urllib.error.HTTPError as err:
             parsed = _parse(err.read())
             retry, error = _classify(err.code, parsed)
